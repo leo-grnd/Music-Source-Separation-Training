@@ -16,7 +16,7 @@ import torch.nn as nn
 current_dir = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(current_dir)
 
-from utils.audio_utils import normalize_audio, denormalize_audio, draw_spectrogram
+from utils.audio_utils import normalize_audio, denormalize_audio, draw_spectrogram, silence_inaudible_parts
 from utils.settings import get_model_from_config, get_subtracted_instrument, parse_args_inference
 from utils.model_utils import bigshifts_wrapper
 from utils.model_utils import prefer_target_instrument, apply_tta, load_start_checkpoint, compile_model, half_model
@@ -54,6 +54,61 @@ def replace_chunk_settings(config: dict, num_overlap: float | None, chunk_size: 
         config.inference.num_overlap = num_overlap
     if chunk_size is not None:
         config.inference.chunk_size = chunk_size
+
+
+def validate_removed_instruments(config: dict, removed_instruments: list[str]) -> None:
+    """ Raise ValueError if these instruments can't be removed before separating the other ones. """
+    validate_selected_instruments(config, removed_instruments, False)
+    if set(removed_instruments) == set(prefer_target_instrument(config)):
+        raise ValueError(f"No instrument is left to separate without {removed_instruments}")
+
+
+def separate_track(
+    model: "torch.nn.Module",
+    args: "argparse.Namespace",
+    config: dict,
+    mix: np.ndarray,
+    device: "torch.device",
+    pbar: bool = False
+) -> dict[str, np.ndarray]:
+    """
+    Separate one mixture of shape (channels, time) with the options of `args`.
+
+    The instruments of `args.remove_first` are separated first and subtracted from the mixture.
+    The other ones are then separated from what is left, where less can be mistaken for them.
+    """
+
+    def separate(audio):
+        waveforms = bigshifts_wrapper(
+            config,
+            model,
+            audio,
+            device,
+            model_type=args.model_type,
+            pbar=pbar,
+            bigshifts=args.bigshifts
+        )
+        # Apply test-time augmentation if enabled
+        if args.use_tta:
+            waveforms = apply_tta(
+                config,
+                model,
+                audio,
+                waveforms,
+                device,
+                args.model_type,
+                bigshifts=args.bigshifts,
+                pbar=pbar
+            )
+        return waveforms
+
+    waveforms = separate(mix)
+    remove_first = getattr(args, "remove_first", None)
+    if remove_first:
+        removed = {instr: waveforms[instr] for instr in remove_first}
+        del waveforms  # don't keep the other stems twice during the second separation
+        waveforms = {**separate(mix - sum(removed.values())), **removed}
+    return waveforms
 
 
 def run_folder(
@@ -103,6 +158,8 @@ def run_folder(
         selected_instruments = getattr(args, "instruments", None)
     if selected_instruments is not None:
         validate_selected_instruments(config, selected_instruments, args.extract_instrumental)
+    if getattr(args, "remove_first", None):
+        validate_removed_instruments(config, args.remove_first)
     os.makedirs(args.store_dir, exist_ok=True)
 
     # Wrap paths with progress bar if not in verbose mode
@@ -145,28 +202,7 @@ def run_folder(
                 mix, norm_params = normalize_audio(mix)
 
         # Perform source separation
-        waveforms_orig = bigshifts_wrapper(
-            config,
-            model,
-            mix,
-            device,
-            model_type=args.model_type,
-            pbar=detailed_pbar,
-            bigshifts=args.bigshifts
-        )
-
-        # Apply test-time augmentation if enabled
-        if args.use_tta:
-            waveforms_orig = apply_tta(
-                config,
-                model,
-                mix,
-                waveforms_orig,
-                device,
-                args.model_type,
-                bigshifts=args.bigshifts,
-                pbar=detailed_pbar
-            )
+        waveforms_orig = separate_track(model, args, config, mix, device, pbar=detailed_pbar)
 
         # Denormalize output audio if normalization was applied
         if "normalize" in config.inference:
@@ -185,6 +221,8 @@ def run_folder(
             if selected_instruments is not None and instr not in selected_instruments:
                 continue
             estimates = waveforms_orig[instr]
+            if getattr(args, "silence_threshold", None) is not None:
+                estimates = silence_inaudible_parts(estimates, mix_orig, sample_rate, args.silence_threshold)
 
             peak: float = float(np.abs(estimates).max())
             if peak <= 1.0 and args.flac_file:
@@ -252,12 +290,16 @@ def proc_folder(dict_args):
 
     # LoRA weights of peft are made for the complete model
     needed_instruments = None if args.lora_checkpoint_peft else args.instruments
+    if needed_instruments and args.remove_first:
+        needed_instruments = [*needed_instruments, *args.remove_first]
     model, config = get_model_from_config(args.model_type, args.config_path, instruments=needed_instruments)
     if 'model_type' in config.training:
         args.model_type = config.training.model_type
-    # Fail on a typo in --instruments before spending time on loading the checkpoint
+    # Fail on a typo in the names of instruments before spending time on loading the checkpoint
     if args.instruments is not None:
         validate_selected_instruments(config, args.instruments, args.extract_instrumental)
+    if args.remove_first:
+        validate_removed_instruments(config, args.remove_first)
     replace_chunk_settings(config, args.num_overlap, args.chunk_size)
     if args.start_check_point:
         checkpoint = torch.load(args.start_check_point, weights_only=False, map_location='cpu')
