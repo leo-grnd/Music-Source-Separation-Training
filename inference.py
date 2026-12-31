@@ -6,6 +6,9 @@ import librosa
 import sys
 import os
 import glob
+from collections import Counter, defaultdict
+from contextlib import suppress
+
 import torch
 import soundfile as sf
 import numpy as np
@@ -16,8 +19,9 @@ import torch.nn as nn
 current_dir = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(current_dir)
 
-from utils.audio_utils import normalize_audio, denormalize_audio, draw_spectrogram, silence_inaudible_parts
-from utils.settings import get_model_from_config, get_subtracted_instrument, parse_args_inference
+from utils.audio_utils import normalize_audio, denormalize_audio, draw_spectrogram, apply_mixture_consistency, \
+    mono_to_stereo, silence_inaudible_parts
+from utils.settings import SEPARATE_MASK_MODELS, get_model_from_config, get_subtracted_instrument, parse_args_inference
 from utils.model_utils import bigshifts_wrapper
 from utils.model_utils import prefer_target_instrument, apply_tta, load_start_checkpoint, compile_model, half_model
 
@@ -58,6 +62,39 @@ def replace_chunk_settings(config: dict, num_overlap: float | None, chunk_size: 
         config.inference.num_overlap = num_overlap
     if chunk_size is not None:
         config.inference.chunk_size = chunk_size
+
+
+def _default_output_dirs(paths: list[str], input_folder: str) -> dict[str, str]:
+    """Keep subdirectories only for tracks with the same name."""
+    by_name = defaultdict(list)
+    for path in paths:
+        name = os.path.splitext(os.path.basename(path))[0]
+        by_name[name.lower()].append(path)
+
+    folders = {}
+    for group in by_name.values():
+        if len(group) == 1:
+            continue
+        # Ignore sidecars like song.txt here. The normal load reports unreadable files.
+        tracks = {}
+        for path in group:
+            with suppress(Exception):
+                librosa.get_samplerate(path)
+                tracks[path] = os.path.splitext(os.path.relpath(path, input_folder))[0]
+        if len(tracks) > 1:
+            folders.update(tracks)
+
+    # Distinguish formats in the same directory without taking a name like song_wav.
+    counts = Counter(folder.lower() for folder in folders.values())
+    reserved = by_name.keys() | counts.keys()
+    for path, folder in folders.items():
+        if counts[folder.lower()] > 1:
+            folder += '_' + os.path.splitext(path)[1][1:]
+            while folder.lower() in reserved:
+                folder += '_'
+            folders[path] = folder
+            reserved.add(folder.lower())
+    return folders
 
 
 def validate_removed_instruments(config: dict, removed_instruments: list[str]) -> None:
@@ -156,6 +193,8 @@ def run_folder(
     sample_rate: int = getattr(config.audio, "sample_rate", 44100)
 
     print(f"Total files found: {len(mixture_paths)}. Using sample rate: {sample_rate}")
+    if args.mix_consistency:
+        print(f'Applying post-processing mixture consistency: type={args.mix_consistency}')
 
     instruments: list[str] = prefer_target_instrument(config)[:]
     if selected_instruments is None:
@@ -165,6 +204,9 @@ def run_folder(
     if getattr(args, "remove_first", None):
         validate_removed_instruments(config, args.remove_first)
     os.makedirs(args.store_dir, exist_ok=True)
+
+    default_dirs = _default_output_dirs(mixture_paths, args.input_folder) if args.filename_template is None else {}
+    written = set()
 
     # Wrap paths with progress bar if not in verbose mode
     if not verbose:
@@ -192,11 +234,9 @@ def run_folder(
 
         # Convert mono audio to expected channel format if needed
         if len(mix.shape) == 1:
-            mix = np.expand_dims(mix, axis=0)
-            if "num_channels" in config.audio:
-                if config.audio["num_channels"] == 2:
-                    print("Convert mono track to stereo...")
-                    mix = np.concatenate([mix, mix], axis=0)
+            mix = mono_to_stereo(np.expand_dims(mix, axis=0), config)
+            if mix.shape[0] == 2:
+                print("Convert mono track to stereo...")
 
         mix_orig = mix.copy()
 
@@ -213,6 +253,13 @@ def run_folder(
             if config.inference["normalize"] is True:
                 for key in waveforms_orig:
                     waveforms_orig[key] = denormalize_audio(waveforms_orig[key], norm_params)
+
+        if args.mix_consistency:
+            waveforms_orig = apply_mixture_consistency(
+                waveforms_orig, mix_orig, method=args.mix_consistency,
+                sample_rate=sample_rate,
+                n_fft=2048, hop_length=512, device=device,
+            )
 
         # Extract instrumental track if requested
         if args.extract_instrumental:
@@ -238,10 +285,10 @@ def run_folder(
 
             # Generate output directory structure using relative paths
             dirnames, fname = format_filename(
-                args.filename_template,
+                args.filename_template if args.filename_template is not None else '{file_name}/{instr}',
                 instr=instr,
                 start_time=int(start_time),
-                file_name=file_name,
+                file_name=default_dirs.get(path, file_name),
                 dir_name=dir_name,
                 model_type=args.model_type,
                 model=os.path.splitext(
@@ -254,6 +301,11 @@ def run_folder(
             os.makedirs(output_dir, exist_ok=True)
 
             output_path: str = os.path.join(output_dir, f"{fname}.{codec}")
+            if args.filename_template is not None:
+                key = os.path.normpath(output_path).lower()
+                if key in written:
+                    print(f"Warning: overwriting {output_path}. Consider adding {{dir_name}} to --filename_template.")
+                written.add(key)
             sf.write(output_path, estimates.T, sr, subtype=subtype)
 
             # Draw and save spectrogram if enabled
@@ -276,6 +328,19 @@ def format_filename(template, **kwargs):
     *dirnames, fname = result.split("/")
     return dirnames, fname
 
+
+def load_inference_checkpoint(path, *, selected_masks=False):
+    """Defer reading unused mask weights until the selection hook has filtered the state dict."""
+    if selected_masks and isinstance(path, (str, os.PathLike)):
+        try:
+            return torch.load(path, weights_only=False, map_location='cpu', mmap=True)
+        except RuntimeError as error:
+            # Older torch.save files cannot be mapped. Do not retry deserialization errors.
+            if not str(error).startswith(('mmap can only be used with files saved with', 'unable to mmap')):
+                raise
+    return torch.load(path, weights_only=False, map_location='cpu')
+
+
 def proc_folder(dict_args):
     args = parse_args_inference(dict_args)
     device = "cpu"
@@ -295,8 +360,10 @@ def proc_folder(dict_args):
     model_load_start_time = time.time()
     torch.backends.cudnn.benchmark = True
 
-    # LoRA weights of peft are made for the complete model
-    needed_instruments = None if args.lora_checkpoint_peft else args.instruments
+    # LoRA weights of peft are made for the complete model, and mixture consistency compares
+    # the mixture with the sum of all instruments
+    needs_all_instruments = args.lora_checkpoint_peft or args.mix_consistency
+    needed_instruments = None if needs_all_instruments else args.instruments
     if needed_instruments and args.remove_first:
         needed_instruments = [*needed_instruments, *args.remove_first]
     model, config = get_model_from_config(args.model_type, args.config_path, instruments=needed_instruments)
@@ -309,7 +376,10 @@ def proc_folder(dict_args):
         validate_removed_instruments(config, args.remove_first)
     replace_chunk_settings(config, args.num_overlap, args.chunk_size)
     if args.start_check_point:
-        checkpoint = torch.load(args.start_check_point, weights_only=False, map_location='cpu')
+        checkpoint = load_inference_checkpoint(
+            args.start_check_point,
+            selected_masks=bool(needed_instruments) and args.model_type in SEPARATE_MASK_MODELS,
+        )
         load_start_checkpoint(args, model, checkpoint, type_='inference', config=config)
         del checkpoint  # the weights are in the model now, don't keep them twice during the separation
     if args.lora_checkpoint_peft:

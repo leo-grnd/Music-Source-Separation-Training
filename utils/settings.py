@@ -27,6 +27,7 @@ INTERNAL_LOSS_MODELS = (
         'sc_former',
         'scnet_roformer',  # deprecated alias of sc_former
         'stem_fission',
+        'stem_fission_unofficial',
         'sc_former_fission',
         'dr_roformer',)
 
@@ -210,7 +211,8 @@ def parse_args_valid(dict_args: Union[Dict, None]) -> argparse.Namespace:
     parser.add_argument("--compile", action='store_true',
                         help="Use torch.compile for faster inference (single GPU only, first batch compiles 1-4 min)")
     parser.add_argument("--half", action='store_true',
-                        help="Run the network of roformer models in pure fp16 instead of autocast (CUDA only, same quality)")
+                        help="Run the network of roformer models in pure fp16 (stem_fission: bf16) instead of autocast"
+                             " (CUDA only, same quality)")
     parser.add_argument("--config_path", type=str, help="Path to config file")
     parser.add_argument("--start_check_point", type=str, default='', help="Initial checkpoint"
                                                                           " to valid weights")
@@ -269,7 +271,8 @@ def parse_args_inference(dict_args: Union[Dict, None]) -> argparse.Namespace:
     parser.add_argument("--compile", action='store_true',
                         help="Use torch.compile for faster inference (single GPU only, first batch compiles 1-4 min)")
     parser.add_argument("--half", action='store_true',
-                        help="Run the network of roformer models in pure fp16 instead of autocast (CUDA only, same quality)")
+                        help="Run the network of roformer models in pure fp16 (stem_fission: bf16) instead of autocast"
+                             " (CUDA only, same quality)")
     parser.add_argument("--config_path", type=str, help="path to config file")
     parser.add_argument("--start_check_point", type=str, default='', help="Initial checkpoint to valid weights")
     parser.add_argument("--input_folder", type=str, help="folder with mixtures to process")
@@ -309,9 +312,12 @@ def parse_args_inference(dict_args: Union[Dict, None]) -> argparse.Namespace:
                         "While this triples the runtime, it reduces noise and slightly improves prediction quality.")
     parser.add_argument("--bigshifts", type=int, default=1,
                         help="Number of circular time shifts to average during demix. Values <= 0 are treated as 1.")
+    parser.add_argument("--mix_consistency", type=str, choices=['waveform', 'stft'], default=None,
+                        help="Apply mixture consistency to the separated stems: 'waveform' for time-domain energy sharing, 'stft' for STFT band correlation.")
     parser.add_argument("--lora_checkpoint_peft", type=str, default='', help="Initial checkpoint to LoRA weights")
-    parser.add_argument("--filename_template", type=str, default='{file_name}/{instr}',
-                        help="Output filename template, without extension, using '/' for subdirectories. Default: '{file_name}/{instr}'")
+    parser.add_argument("--filename_template", type=str, default=None,
+                        help="Output path without extension. Default: '{file_name}/{instr}' with '{dir_name}'"
+                             " added for repeated names.")
     parser.add_argument("--lora_checkpoint_loralib", type=str, default='', help="Initial checkpoint to LoRA weights")
     if dict_args is not None:
         args = parser.parse_args([])
@@ -320,6 +326,9 @@ def parse_args_inference(dict_args: Union[Dict, None]) -> argparse.Namespace:
         args = argparse.Namespace(**args_dict)
     else:
         args = parser.parse_args()
+    # a negative number would silence everything, also what is louder than the mixture
+    if args.silence_threshold is not None and not args.silence_threshold > 0:
+        raise ValueError(f"--silence_threshold must be greater than 0, e.g. 35, got {args.silence_threshold}")
     args.pcm_type = validate_sndfile_subtype(args)
 
     return args
@@ -488,6 +497,9 @@ def get_model_from_config(
         model = MelBandConformer(**dict(config.model))
     elif model_type == 'stem_fission':
         from models.stem_fission import StemFission
+        model = StemFission(**dict(config.model))
+    elif model_type == 'stem_fission_unofficial':
+        from models.stem_fission_unofficial import StemFission
         model = StemFission(**dict(config.model))
     elif model_type == 'sc_former_fission':
         from models.sc_former_fission import SCFormerFission

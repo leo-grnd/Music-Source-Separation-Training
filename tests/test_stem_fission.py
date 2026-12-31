@@ -1,164 +1,221 @@
-"""CPU tests for the Stem Fission model with a tiny, randomly initialised PupuM2D encoder.
-
-No downloads: the encoder checkpoint layout is emulated with a tiny safetensors file.
-"""
+"""CPU tests for the official Stem Fission networks with tiny random weights (no downloads)."""
 import copy
-import json
+from unittest.mock import patch
 
 import pytest
 import torch
 import yaml
 
-pytest.importorskip("timm")
-pytest.importorskip("safetensors")
+from models.stem_fission import StemFission
+from models.stem_fission import stem_fission as sf
+from models.stem_fission.encoder import AudioEncoder, EncoderConfig
+from models.stem_fission.rotary import apply_rotary, rotary_embedding
 
-from models.stem_fission import StemFission  # noqa: E402
-from models.stem_fission import pupum2d_features as pf  # noqa: E402
+pytestmark = pytest.mark.filterwarnings("ignore:Stem Fission. no encoder_checkpoint")
 
-pytestmark = pytest.mark.filterwarnings("ignore:Stem Fission. no PupuM2D checkpoint")
+FOUR = ['vocals', 'drums', 'bass', 'other']
+LARGE = dict(separators=[{'stems': ['vocals']}, {'stems': ['drums']}, {'stems': ['bass']}], residual='other',
+             refinement_passes=3, strides=[1, 1])
+SMALL = dict(separators=[{'stems': ['drums', 'bass', 'other', 'vocals']}], strides=[1, 2, 4, 2, 1],
+             conv_kernel=3, value_gain=True)
 
-TINY_ENCODER = dict(embed_dim=32, depth=2, num_heads=2)
+
+@pytest.fixture(autouse=True)
+def clear_encoders():
+    sf._ENCODERS.clear()
+    yield
+    sf._ENCODERS.clear()
 
 
-def tiny_kwargs(**over):
-    kw = dict(
-        dim=32, depth=2, heads=2, dim_head=16,
-        stft_n_fft=256, stft_hop_length=64, stft_win_length=256,
-        sfc_dim=16, sfc_num_bands=8, sfc_heads=2, sfc_chunk_rows=16,
-        pupum2d_checkpoint=None, pupum2d_model_overrides=TINY_ENCODER,
-        cond_pool_channels=8, adapter_hidden=16,
-        multi_stft_resolutions_window_sizes=(256, 128),
-    )
+def kwargs(variant, **over):
+    kw = dict(stems=FOUR, encoder_dim=128, encoder_depth=1, encoder_heads=2, dim=16, heads=2, bands=6,
+              spectral_dim=8, spectral_heads=2, multi_stft_resolutions_window_sizes=[512, 256])
+    kw.update(variant)
     kw.update(over)
     return kw
 
 
+def build(variant, **over):
+    torch.manual_seed(0)
+    model = StemFission(**kwargs(variant, **over))
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.normal_(std=0.1)
+    return model
+
+
 @pytest.fixture
 def audio():
-    torch.manual_seed(0)
+    torch.manual_seed(1)
     return torch.randn(2, 2, 22050) * 0.1
 
 
-def test_forward_shapes(audio):
-    torch.manual_seed(0)
-    model = StemFission(**tiny_kwargs()).eval()
+def test_rotary_matches_the_complex_rotation():
+    x, angles = torch.randn(3, 5, 8), torch.randn(5, 4)
+    pairs = torch.view_as_complex(x.unflatten(-1, (-1, 2)))
+    expected = torch.view_as_real(pairs * torch.polar(torch.ones_like(angles), angles)).flatten(-2)
+    torch.testing.assert_close(apply_rotary(x, rotary_embedding(angles)), expected)
+    # torch.compile takes another branch, written with real numbers
+    with patch.object(torch.compiler, 'is_compiling', return_value=True):
+        torch.testing.assert_close(apply_rotary(x, rotary_embedding(angles)), expected)
+
+
+@pytest.mark.parametrize('variant', [LARGE, SMALL])
+def test_stems_follow_the_config_order(audio, variant):
     with torch.no_grad():
-        out = model(audio)
-    assert out.shape == audio.shape
+        reference = dict(zip(FOUR, build(variant).eval()(audio).unbind(1)))
+        order = ['other', 'vocals', 'bass', 'drums']
+        output = build(variant, stems=order).eval()(audio)
+    assert output.shape == (2, 4, 2, audio.shape[-1])
+    for name, stem in zip(order, output.unbind(1)):
+        torch.testing.assert_close(stem, reference[name])
 
-    # zero_dc drops the DC bin of every stem, so switch it off to check exact mixture consistency
-    model4 = StemFission(**tiny_kwargs(num_stems=4, zero_dc=False)).eval()
+
+def test_residual_stem_completes_the_mixture(audio):
     with torch.no_grad():
-        out4 = model4(audio)
-    assert out4.shape == (2, 4, 2, audio.shape[-1])
-    # mixture consistency: the stems sum back to the mixture (up to the STFT round trip)
-    assert torch.allclose(out4.sum(1), audio, atol=1e-5)
+        output = build(LARGE).eval()(audio)
+    torch.testing.assert_close(output.sum(1), audio, atol=1e-5, rtol=0)
 
 
-def test_encoder_is_not_part_of_the_module(audio):
-    torch.manual_seed(0)
-    model = StemFission(**tiny_kwargs())
+def test_only_needed_separators_are_built(audio):
+    full, single = build(LARGE).eval(), build(LARGE, stems=['drums']).eval()
+    assert list(full.separators) == ['vocals', 'drums', 'bass']
+    assert list(single.separators) == ['drums']
+    single.separators['drums'].load_state_dict(full.separators['drums'].state_dict())
     with torch.no_grad():
-        model.eval()(audio)  # builds and caches the encoder
-    keys = list(model.state_dict())
-    assert not any(k.startswith(("student.", "patch_embed.")) or ".student." in k for k in keys)
-    names = [n for n, _ in model.named_parameters()]
-    assert not any("student" in n for n in names)
-    copy.deepcopy(model)  # what AveragedModel does for EMA
+        output = single(audio)
+        assert output.shape == audio.shape
+        torch.testing.assert_close(output, full(audio)[:, 1])
 
 
-def test_zero_initialised_adapters_do_not_change_the_output(audio):
+def test_unknown_stem_is_rejected():
+    with pytest.raises(ValueError, match='piano'):
+        StemFission(**kwargs(LARGE, stems=['vocals', 'piano']))
+
+
+def test_released_files_are_loaded(tmp_path, audio):
     torch.manual_seed(0)
-    model = StemFission(**tiny_kwargs()).eval()
+    source = build(LARGE)
+    encoder = AudioEncoder(EncoderConfig(dim=128, depth=1, heads=2))
+    torch.save(encoder.state_dict(), tmp_path / 'encoder.pt')
+    separators = []
+    for name, network in source.separators.items():
+        torch.save(network.state_dict(), tmp_path / f'{name}.pt')
+        separators.append({'stems': [name], 'checkpoint': str(tmp_path / f'{name}.pt')})
+    model = StemFission(**kwargs(LARGE, separators=separators, encoder_checkpoint=str(tmp_path / 'encoder.pt')))
+    for name, tensor in source.state_dict().items():
+        assert torch.equal(tensor, model.state_dict()[name])
     with torch.no_grad():
-        conditioned = model(audio)
-        model.use_conditioning = False
-        plain = model(audio)
-    assert torch.equal(conditioned, plain)
+        model.eval()(audio)
+    loaded, = sf._ENCODERS.values()
+    assert torch.equal(loaded.norm.weight, encoder.norm.weight)
+    assert not any(parameter.requires_grad for parameter in loaded.parameters())
 
 
-def test_single_pass_checkpoint_loads_into_mimo_model_unchanged(audio):
-    torch.manual_seed(0)
-    single = StemFission(**tiny_kwargs()).eval()
-    mimo = StemFission(**tiny_kwargs(num_passes=3)).eval()
-    missing, unexpected = mimo.load_state_dict(single.state_dict(), strict=False)
-    assert sorted(missing) == ['feedback_proj.0.bias', 'feedback_proj.0.weight', 'pass_emb']
-    assert unexpected == []
+def test_missing_weights_say_where_to_get_them():
+    separators = [{'stems': ['vocals'], 'checkpoint': 'pretrained/missing.pt'}]
+    with pytest.raises(FileNotFoundError, match='huggingface.co/facebook/stem-fission'):
+        StemFission(**kwargs(LARGE, stems=['vocals'], separators=separators))
+
+
+def test_encoder_is_not_part_of_the_checkpoint(audio):
+    model = build(LARGE, stems=['vocals']).eval()
     with torch.no_grad():
-        assert torch.allclose(mimo(audio), single(audio), atol=1e-6)
+        expected = model(audio)
+    assert all(name.startswith('separators.vocals.') for name in model.state_dict())
+    ema = copy.deepcopy(model)  # what AveragedModel does for EMA
+    with torch.no_grad():
+        torch.testing.assert_close(ema(audio), expected)
+    assert len(sf._ENCODERS) == 1
 
 
-@pytest.mark.parametrize("num_passes", [1, 3])
-def test_training_step(audio, num_passes):
-    torch.manual_seed(0)
-    model = StemFission(**tiny_kwargs(num_passes=num_passes, use_torch_checkpoint=True)).train()
+@pytest.mark.parametrize('variant, stems', [(LARGE, ['vocals']), (LARGE, FOUR), (SMALL, FOUR)])
+def test_checkpointing_does_not_change_loss_and_gradients(audio, variant, stems):
+    target = torch.randn(2, len(stems), 2, audio.shape[-1]) * 0.05
+    results = []
+    for memory in (dict(), dict(use_torch_checkpoint=True, checkpoint_chunks=7)):
+        model = build(variant, stems=stems, **memory).train()
+        loss, (l1, stft) = model(audio, target, return_loss_breakdown=True)
+        assert torch.isfinite(loss) and l1 > 0 and stft > 0
+        loss.backward()
+        results.append((loss.detach(), {name: p.grad for name, p in model.named_parameters()}))
+    (loss, grads), (loss_saving, grads_saving) = results
+    torch.testing.assert_close(loss_saving, loss)
+    for name, grad in grads.items():
+        assert grad is not None, name
+        torch.testing.assert_close(grads_saving[name], grad, atol=1e-5, rtol=1e-3)
+
+
+def test_loss_weights_every_pass(audio):
     target = torch.randn(2, 1, 2, audio.shape[-1]) * 0.05
-    loss, (l1, mr) = model(audio, target, return_loss_breakdown=True)
-    assert torch.isfinite(loss) and l1 > 0 and mr > 0
-    loss.backward()
-    assert model.adapters[0].gate.grad is not None and model.adapters[0].gate.grad.abs().sum() > 0
-    assert all(p.grad is not None for p in model.parameters() if p.requires_grad)
+    model = build(LARGE, stems=['vocals'], pass_loss_weights=[1, 2, 5]).train()
+    with torch.no_grad():
+        loss = model(audio, target[:, 0])
+        parts = [sum(model._loss(estimate, target)) for estimate in model._separate(audio, 3)]
+    torch.testing.assert_close(loss, (parts[0] + 2 * parts[1] + 5 * parts[2]) / 8)
 
 
-def test_align_to_frames_uses_frame_centres():
-    # a ramp on the 25 Hz grid must come out as the same ramp in seconds on the 100 Hz grid
-    t_in = torch.arange(10, dtype=torch.float32)
-    t0, rate_in, rate_out = 0.02, 25.0, 100.0
-    feats = (t0 + t_in / rate_in).view(1, 1, -1, 1)
-    out = pf.align_to_frames(feats, t0, rate_in, 30, rate_out).flatten()
-    expected = (torch.arange(30) / rate_out).clamp(min=t0, max=t0 + 9 / rate_in)
-    assert torch.allclose(out, expected, atol=1e-6)
+def test_active_stem_ids(audio):
+    model = build(SMALL).train()
+    target = torch.randn(2, 4, 2, audio.shape[-1]) * 0.05
+    with torch.no_grad():
+        expected = sum(model._loss(model._separate(audio, 1)[0][:, [0, 2]], target[:, [0, 2]]))
+        torch.testing.assert_close(model(audio, target, active_stem_ids=[0, 2]), expected)
+        torch.testing.assert_close(model(audio, target[:, [0, 2]], active_stem_ids=[0, 2]), expected)
 
 
-def test_loading_a_pupum2d_checkpoint_folder(tmp_path):
-    from safetensors.torch import save_file
-
-    torch.manual_seed(0)
-    student = pf.PupuM2DFeatureExtractor(dict(TINY_ENCODER, mlp_ratio=4.0, patch_size=[4, 16]),
-                                         dict(sample_rate=24000, hop_size=240, n_fft=1024, win_size=1024,
-                                              n_mels=128, fmax=12000))
-    teacher = copy.deepcopy(student)
-    for p in teacher.parameters():
-        p.data.add_(1.0)
-    state = {k: v for k, v in student.state_dict().items() if k.startswith("patch_embed.")}
-    state.update({k: v for k, v in student.state_dict().items() if k.startswith("student.")})
-    state.update({"teacher." + k[len("student."):]: v
-                  for k, v in teacher.state_dict().items() if k.startswith("student.")})
-    folder = tmp_path / "pupum2d_tiny"
-    ckpt = folder / "checkpoint" / "step-1"
-    ckpt.mkdir(parents=True)
-    save_file({k: v.contiguous() for k, v in state.items()}, str(ckpt / "model.safetensors"))
-    # the released args.json files contain trailing commas
-    args = {"model": dict(TINY_ENCODER, patch_size=[4, 16], use_swiglu=True, qk_norm=True),
-            "preprocess": {"sample_rate": 24000, "hop_size": 240, "n_fft": 1024, "win_size": 1024,
-                           "n_mels": 128, "fmin": 0, "fmax": 12000, "normalize": True, "flip_ft": True}}
-    (folder / "args.json").write_text(json.dumps(args, indent=2).replace("\n}", ",\n}"))
-
-    assert pf.encoder_dims(str(folder), pool_channels=8) == (3, 64)
-    loaded = pf.build_feature_extractor(str(folder))
-    # no q_norm/k_norm tensors in the checkpoint -> qk_norm is off, whatever args.json says
-    assert not any(".q_norm." in k for k in loaded.state_dict())
-    w = "student.blocks.0.attn.qkv.weight"
-    assert torch.equal(loaded.state_dict()[w], student.state_dict()[w])
-    loaded_teacher = pf.build_feature_extractor(str(folder), branch="teacher")
-    assert torch.equal(loaded_teacher.state_dict()[w], teacher.state_dict()[w])
-
-    states, _ = loaded(torch.randn(1, 2, 44100) * 0.1, 44100, pool_channels=8, autocast_dtype=None)
-    assert states.shape == (1, 3, 25, 64)
-
-
-def test_get_model_from_config(tmp_path):
+@pytest.mark.parametrize('name, stems, parameters', [
+    ('musdb18_stem_fission_v1_large', FOUR, 194.4),
+    ('vocals_stem_fission_v1_large', ['vocals'], 64.8),
+    ('musdb18_stem_fission_v1_small', FOUR, 40.4),
+])
+def test_shipped_configs(tmp_path, name, stems, parameters):
+    from utils.model_utils import prefer_target_instrument
     from utils.settings import INTERNAL_LOSS_MODELS, get_model_from_config
 
-    assert "stem_fission" in INTERNAL_LOSS_MODELS
-    config = {
-        "audio": {"chunk_size": 22050, "num_channels": 2, "sample_rate": 44100, "min_mean_abs": 0.0},
-        "model": tiny_kwargs(multi_stft_resolutions_window_sizes=[256, 128]),
-        "training": {"batch_size": 1, "instruments": ["vocals", "other"], "target_instrument": "vocals",
-                     "lr": 1e-4, "optimizer": "adam", "use_amp": False},
-        "inference": {"batch_size": 1, "num_overlap": 2},
-    }
-    path = tmp_path / "config.yaml"
+    assert 'stem_fission' in INTERNAL_LOSS_MODELS
+    with open(f'configs/config_{name}.yaml', encoding='utf-8') as file:
+        config = yaml.safe_load(file)
+    for separator in config['model']['separators']:
+        assert separator['checkpoint'].startswith('pretrained/stem_fission/')
+        separator['checkpoint'] = None
+    path = tmp_path / 'config.yaml'
     path.write_text(yaml.safe_dump(config))
-    model, cfg = get_model_from_config("stem_fission", str(path))
+    model, config = get_model_from_config('stem_fission', str(path))
     assert isinstance(model, StemFission)
+    assert model.stems == stems == list(prefer_target_instrument(config))
+    assert config.inference.get('chunk_size', config.audio.chunk_size) == 8 * 44100
+    assert sum(p.numel() for p in model.parameters()) / 1e6 == pytest.approx(parameters, abs=0.1)
+
+
+def test_half_inference_runs_without_autocast(audio):
+    from ml_collections import ConfigDict
+    from utils.model_utils import half_model
+
+    model, config = build(LARGE).eval(), ConfigDict({'training': {'use_amp': True}})
+    with torch.no_grad():
+        expected = model(audio)
+        assert half_model(model, config) is model
+        output = model(audio)
+    assert config.training.use_amp is False
+    assert {p.dtype for p in model.parameters()} == {torch.bfloat16}
+    assert output.dtype == torch.float32
+    torch.testing.assert_close(output, expected, atol=0.02, rtol=0)
+
+
+def test_compile_model_compiles_the_attention_blocks(audio):
+    from utils.model_utils import compile_model
+
+    model = build(LARGE, stems=['vocals']).eval()
+    keys = list(model.state_dict())
+    with torch.no_grad():
+        expected = model(audio)
+        with patch.object(torch, 'compile', side_effect=lambda function, **kw: function) as compiled:
+            assert compile_model(model) is model
+        assert compiled.call_count == 6  # time and band blocks of 2 layers, bins -> bands and bands -> bins
+        assert all(layer.time._compiled_call_impl and layer.band._compiled_call_impl
+                   for layer in model.separators['vocals'].layers)
+        for module in model.modules():
+            module._compiled_call_impl = None  # the tests don't need a C++ compiler
+        torch.testing.assert_close(model(audio), expected)
+    assert list(model.state_dict()) == keys

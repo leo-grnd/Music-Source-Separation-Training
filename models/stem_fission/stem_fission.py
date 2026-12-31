@@ -1,309 +1,201 @@
 """
-Stem Fission: source separation conditioned on pre-learned PupuM2D embeddings.
-Re-implementation for Music-Source-Separation-Training (MSST) from the paper
-"Stem Fission: Source Separation Using Pre-learned Embeddings" (arXiv:2612.27694).
-The authors released no code; details the paper leaves open are marked "ASSUMPTION".
+Official Stem Fission networks (https://github.com/facebookresearch/stem-fission, MIT) behind the MSST model interface.
 
-Pipeline (one model per target stem, as in the paper):
-  mixture (B, 2, N) 44.1 kHz
-   |-- complex STFT (n_fft 2048, hop 441 -> 100 Hz) --> SFC-CA encoder --> band tokens (B, T, 256, 512)
-   |-- frozen PupuM2D-Huge --> 33 hidden states, 8 bands x 128 ch, LayerNorm, 25 Hz -> 100 Hz
-   |                         --> 9 gated adapters (before stage 1 + after each of 8 stages),
-   |                             each with its own per-channel softmax over the 33 layers,
-   |                             output broadcast to all 256 band tokens of the frame
-   '-- 8 axial RoFormer stages (time attention, band attention; d=512, 8 heads x 64, RoPE)
-       --> SFC-CA decoder --> complex mask per bin --> iSTFT
-  Optional MIMO refinement (Stage 2/3): `num_passes` passes through the same network; pass k>0
-  also sees the previous source estimates through zero-initialised feedback projections and a
-  zero-initialised per-pass embedding, so a converged single-pass checkpoint loads unchanged.
-
-Training loss: waveform L1 + multi-resolution complex-STFT L1 (5 scales), averaged over passes
-with weights 1:2:3 (paper), computed inside forward() like the other MSST RoFormers.
+A frozen audio encoder describes the mixture, and one or several separators mask its spectrogram given
+these features. The networks are in encoder.py and separator.py; this file loads the released weights,
+puts the stems in the order of the config and computes the training loss.
 """
-from functools import partial
-from typing import Optional, Sequence
+import os
+import warnings
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.checkpoint import checkpoint
-from einops import rearrange
-from rotary_embedding_torch import RotaryEmbedding
 
-from models.bs_roformer.mel_band_roformer import Transformer
-from models.stem_fission.sfc import SFCEncoder, SFCDecoder
-from models.stem_fission.pupum2d_features import get_feature_extractor, align_to_frames, encoder_dims
+from models.stem_fission.encoder import AudioEncoder, EncoderConfig
+from models.stem_fission.separator import CHANNELS, Separator, SeparatorConfig, SpectralAttention, TransformerBlock
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+# Encoders are frozen, so all copies of the model in a process (e.g. EMA) share one per device
+_ENCODERS: Dict[Tuple, AudioEncoder] = {}
 
 
-class CondAdapter(nn.Module):
-    """Gated adapter: per-channel softmax over encoder layers -> MLP with depthwise temporal conv
-    -> tanh gate initialised at zero (Flamingo/ControlNet style), so training starts from the
-    unconditioned separator. ASSUMPTION: the paper names the parts (hidden 512, depthwise kernel 3,
-    zero-initialised output gate) but gives no formula."""
+def load_weights(path: str) -> Dict[str, torch.Tensor]:
+    """Read a released file. A relative path is looked up in the current directory, then in the repo root."""
+    candidates = [path] if os.path.isabs(path) else [path, os.path.join(REPO_ROOT, path)]
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return torch.load(candidate, map_location='cpu', weights_only=True)
+    raise FileNotFoundError(
+        f"Stem Fission weights not found: {path}. Download them from "
+        "https://huggingface.co/facebook/stem-fission, see docs/stem_fission.md")
 
-    def __init__(self, num_states, cond_dim, out_dim, hidden=512, kernel=3):
-        super().__init__()
-        self.num_states, self.cond_dim = num_states, cond_dim
-        self.layer_logits = nn.Parameter(torch.zeros(num_states * cond_dim))  # flat -> AdamW under Muon split
-        self.proj_in = nn.Linear(cond_dim, hidden)
-        self.dwconv = nn.Conv1d(hidden, hidden, kernel, padding=kernel // 2, groups=hidden)
-        self.proj_out = nn.Linear(hidden, out_dim)
-        self.gate = nn.Parameter(torch.zeros(out_dim))
 
-    def forward(self, states):  # (B, L, T, C) -> (B, T, out_dim)
-        w = self.layer_logits.view(self.num_states, self.cond_dim).softmax(dim=0)
-        x = torch.einsum('bltc,lc->btc', states, w.to(states.dtype))
-        x = self.proj_in(x)
-        x = self.dwconv(x.transpose(1, 2)).transpose(1, 2)
-        x = self.proj_out(F.silu(x))
-        return x * torch.tanh(self.gate).to(x.dtype)
+def get_encoder(checkpoint: Optional[str], config: EncoderConfig, device: torch.device) -> AudioEncoder:
+    """Frozen encoder on `device`, in bf16 on CUDA like the official code and in fp32 elsewhere."""
+    key = (checkpoint, config, str(device))
+    if key not in _ENCODERS:
+        encoder = AudioEncoder(config)
+        if checkpoint:
+            encoder.load_state_dict(load_weights(checkpoint))
+        else:
+            warnings.warn('Stem Fission: no encoder_checkpoint given, using a RANDOMLY initialised encoder')
+        dtype = torch.bfloat16 if device.type == 'cuda' else torch.float32
+        _ENCODERS[key] = encoder.to(device, dtype).eval().requires_grad_(False)
+    return _ENCODERS[key]
 
 
 class StemFission(nn.Module):
+    """
+    Args:
+        stems: Stems to return, in the order of `training.instruments` (or only `training.target_instrument`).
+        separators: Released separators, each with its output `stems` in order and its `checkpoint`
+            (None: no weights are loaded). Those that `stems` don't need are not built.
+        residual: Stem computed as the mixture minus all the others.
+        encoder_checkpoint: Weights of the frozen encoder. They are never saved in MSST checkpoints.
+        encoder_dim, encoder_depth, encoder_heads: Size of the encoder.
+        refinement_passes: Passes that the separators were trained with, 0 for a single-pass model.
+        inference_passes: Passes in inference. Default: refinement_passes.
+        pass_loss_weights: Weight of every pass in the loss. Default: 1, 2, 3, ...
+        use_torch_checkpoint: Recompute activations in the backward pass, to train with much less memory.
+        checkpoint_chunks: Parts that the attention blocks are split into for that: more parts, less memory.
+        The other arguments are described in SeparatorConfig.
+    """
+
     def __init__(
             self,
-            dim: int = 512,
             *,
-            depth: int = 8,
+            stems: Sequence[str],
+            separators: Sequence[dict],
+            residual: Optional[str] = None,
+            encoder_checkpoint: Optional[str] = None,
+            encoder_dim: int = 1280,
+            encoder_depth: int = 32,
+            encoder_heads: int = 16,
+            dim: int = 512,
             heads: int = 8,
-            dim_head: int = 64,
-            ff_mult: int = 4,
-            attn_dropout: float = 0.0,
-            ff_dropout: float = 0.0,
-            flash_attn: bool = True,
-            stereo: bool = True,
-            num_stems: int = 1,
-            sample_rate: int = 44100,
-            stft_n_fft: int = 2048,
-            stft_hop_length: int = 441,
-            stft_win_length: int = 2048,
-            stft_normalized: bool = False,
-            zero_dc: bool = True,
-            # SFC-CA front end / decoder
-            sfc_dim: int = 192,
-            sfc_num_bands: int = 256,
-            sfc_heads: int = 8,
-            sfc_ff_mult: int = 4,
-            sfc_chunk_rows: int = 256,
-            # PupuM2D conditioning
-            use_conditioning: bool = True,
-            pupum2d_checkpoint: Optional[str] = None,
-            pupum2d_branch: str = 'student',
-            pupum2d_model_overrides: Optional[dict] = None,
-            pupum2d_preprocess_overrides: Optional[dict] = None,
-            pupum2d_weights_dtype: str = 'bfloat16',
-            pupum2d_device: Optional[str] = None,  # e.g. 'cuda:1' to keep the 0.8B encoder off the training GPU
-            cond_pool_channels: int = 128,
-            adapter_hidden: int = 512,
-            adapter_kernel: int = 3,
-            # MIMO refinement
-            num_passes: int = 1,
+            bands: int = 256,
+            spectral_dim: int = 192,
+            spectral_heads: int = 8,
+            strides: Sequence[int] = (1,) * 8,
+            conv_kernel: int = 0,
+            value_gain: bool = False,
+            refinement_passes: int = 0,
             inference_passes: Optional[int] = None,
             pass_loss_weights: Optional[Sequence[float]] = None,
-            mixture_consistency: bool = True,
-            # loss
             multi_stft_resolution_loss_weight: float = 1.0,
             multi_stft_resolutions_window_sizes: Sequence[int] = (4096, 2048, 1024, 512, 256),
             multi_stft_hop_size: int = 147,
-            multi_stft_normalized: bool = False,
             use_torch_checkpoint: bool = False,
+            checkpoint_chunks: int = 8,
     ):
         super().__init__()
-        self.dim = dim
-        self.audio_channels = 2 if stereo else 1
-        self.num_stems = num_stems
-        self.sample_rate = sample_rate
-        self.zero_dc = zero_dc
-        self.use_torch_checkpoint = use_torch_checkpoint
-        self.stft_kwargs = dict(n_fft=stft_n_fft, hop_length=stft_hop_length, win_length=stft_win_length,
-                                normalized=stft_normalized)
-        self.stft_win_length = stft_win_length
-        self.n_freqs = stft_n_fft // 2 + 1
-        in_ch = 2 * self.audio_channels
+        self.stems = list(stems)
+        self.residual = residual
+        self.encoder_checkpoint = encoder_checkpoint
+        self.encoder_config = EncoderConfig(dim=encoder_dim, depth=encoder_depth, heads=encoder_heads)
 
-        self.front = SFCEncoder(in_ch, self.n_freqs, sfc_dim, sfc_num_bands, sfc_heads, dim,
-                                sample_rate, sfc_ff_mult, sfc_chunk_rows)
-        self.back = SFCDecoder(self.n_freqs, in_ch * num_stems, sfc_dim, sfc_num_bands, sfc_heads, dim,
-                               sample_rate, sfc_ff_mult, sfc_chunk_rows)
+        outputs = [name for separator in separators for name in separator['stems']]
+        unknown = set(self.stems) - set(outputs) - {residual}
+        if unknown or not self.stems:
+            raise ValueError(f'stems must be some of {outputs + [residual] * bool(residual)}, got {self.stems}')
 
-        tkw = dict(dim=dim, heads=heads, dim_head=dim_head, attn_dropout=attn_dropout,
-                   ff_dropout=ff_dropout, ff_mult=ff_mult, flash_attn=flash_attn)
-        time_rotary = RotaryEmbedding(dim=dim_head)
-        band_rotary = RotaryEmbedding(dim=dim_head)
-        self.layers = nn.ModuleList([
-            nn.ModuleList([Transformer(depth=1, rotary_embed=time_rotary, **tkw),
-                           Transformer(depth=1, rotary_embed=band_rotary, **tkw)])
-            for _ in range(depth)
-        ])
+        self.separators = nn.ModuleDict()
+        self.separator_stems = []
+        for separator in separators:
+            names = list(separator['stems'])
+            if residual not in self.stems and not set(names) & set(self.stems):
+                continue
+            network = Separator(SeparatorConfig(
+                stems=len(names), dim=dim, heads=heads, bands=bands, spectral_dim=spectral_dim,
+                spectral_heads=spectral_heads, feature_layers=encoder_depth + 1,
+                refinement_passes=refinement_passes, strides=tuple(strides), conv_kernel=conv_kernel,
+                value_gain=value_gain, use_checkpoint=use_torch_checkpoint,
+                checkpoint_chunks=checkpoint_chunks,
+            ))
+            if separator.get('checkpoint'):
+                network.load_state_dict(load_weights(separator['checkpoint']))
+            self.separators['_'.join(names)] = network
+            self.separator_stems.append(names)
 
-        # conditioning
-        self.use_conditioning = use_conditioning
-        self.pupum2d_checkpoint = pupum2d_checkpoint
-        self.pupum2d_branch = pupum2d_branch
-        self.pupum2d_model_overrides = dict(pupum2d_model_overrides or {})
-        self.pupum2d_preprocess_overrides = dict(pupum2d_preprocess_overrides or {})
-        self.pupum2d_weights_dtype = getattr(torch, pupum2d_weights_dtype)
-        self.pupum2d_device = pupum2d_device
-        self.cond_pool_channels = cond_pool_channels
-        if use_conditioning:
-            num_states, cond_dim = encoder_dims(pupum2d_checkpoint, self.pupum2d_model_overrides,
-                                                self.pupum2d_preprocess_overrides, cond_pool_channels)
-            self.adapters = nn.ModuleList([
-                CondAdapter(num_states, cond_dim, dim, adapter_hidden, adapter_kernel) for _ in range(depth + 1)
-            ])
+        self.train_passes = max(1, refinement_passes)
+        self.inference_passes = inference_passes or self.train_passes
+        weights = list(pass_loss_weights or range(1, self.train_passes + 1))
+        if len(weights) != self.train_passes:
+            raise ValueError(f'pass_loss_weights must have {self.train_passes} values, got {weights}')
+        self.pass_loss_weights = weights
 
-        # MIMO
-        self.num_passes = num_passes
-        self.inference_passes = inference_passes
-        self.mixture_consistency = mixture_consistency
-        w = list(pass_loss_weights) if pass_loss_weights else list(range(1, num_passes + 1))
-        assert len(w) == num_passes, 'pass_loss_weights must have num_passes entries'
-        self.pass_loss_weights = w
-        if num_passes > 1:
-            self.pass_emb = nn.Parameter(torch.zeros(num_passes * dim))
-            self.feedback_proj = nn.ModuleList([nn.Linear(dim, dim) for _ in range(num_stems)])
-            for lin in self.feedback_proj:
-                nn.init.zeros_(lin.weight)
-                nn.init.zeros_(lin.bias)
-
-        # loss
         self.multi_stft_resolution_loss_weight = multi_stft_resolution_loss_weight
         self.multi_stft_resolutions_window_sizes = tuple(multi_stft_resolutions_window_sizes)
-        self.multi_stft_n_fft = stft_n_fft
-        self.multi_stft_kwargs = dict(hop_length=multi_stft_hop_size, normalized=multi_stft_normalized)
+        self.multi_stft_hop_size = multi_stft_hop_size
 
-    # ------------------------------------------------------------------ helpers
-    def _ckpt(self, fn, *args):
-        if self.use_torch_checkpoint and self.training and torch.is_grad_enabled():
-            return checkpoint(fn, *args, use_reentrant=False)
-        return fn(*args)
+    def half_inference(self):
+        """Convert the separators to bf16 for `--half`: pure bf16 without autocast, like the official code."""
+        print('Use bf16 for the Stem Fission separators (STFT / iSTFT stay in fp32)')
+        self.separators.to(torch.bfloat16)
 
-    def _window(self, device):
-        return torch.hann_window(self.stft_win_length, device=device)
+    def compile_blocks(self):
+        """Compile the attention blocks of the separators for `--compile` (the whole model is too large for it)."""
+        for module in self.separators.modules():
+            if isinstance(module, TransformerBlock):
+                module.compile(dynamic=False)
+            elif isinstance(module, SpectralAttention):
+                module._attend = torch.compile(module._attend, dynamic=False)
 
-    @staticmethod
-    def _spec_to_input(spec):
-        """complex (B, S, F, T) -> real (B, 2S, T, F)"""
-        x = torch.view_as_real(spec)  # B S F T 2
-        return rearrange(x, 'b s f t c -> b (s c) t f')
+    @torch.no_grad()
+    def _features(self, mixture):
+        """Encoder features (B, frames, layers, channels), without gradients."""
+        encoder = get_encoder(self.encoder_checkpoint, self.encoder_config, mixture.device)
+        with torch.autocast(mixture.device.type, enabled=False):
+            return encoder(mixture.float())
 
-    @torch.compiler.disable
-    def _conditioning(self, raw_audio, n_frames):
-        out_device = raw_audio.device
-        enc_device = torch.device(self.pupum2d_device) if self.pupum2d_device else out_device
-        enc = get_feature_extractor(self.pupum2d_checkpoint, enc_device, self.pupum2d_branch,
-                                    self.pupum2d_model_overrides, self.pupum2d_preprocess_overrides,
-                                    dtype=self.pupum2d_weights_dtype if enc_device.type == 'cuda' else torch.float32)
-        states, t0 = enc(raw_audio.to(enc_device), self.sample_rate, self.cond_pool_channels)
-        frame_rate_out = self.sample_rate / self.stft_kwargs['hop_length']
-        states = align_to_frames(states, t0, enc.frame_rate, n_frames, frame_rate_out)
-        return states.to(out_device, non_blocking=True)
+    def _separate(self, mixture, passes) -> List[torch.Tensor]:
+        """Estimates (B, stems, channels, samples) after every pass."""
+        features = self._features(mixture).to(next(self.parameters()).dtype)
+        networks = [network.forward_passes(mixture, features, passes) for network in self.separators.values()]
+        results = []
+        for estimates in zip(*networks):
+            found = {}
+            for names, estimate in zip(self.separator_stems, estimates):
+                found.update(zip(names, estimate.unbind(1)))
+            if self.residual in self.stems:
+                found[self.residual] = mixture - sum(found.values())
+            results.append(torch.stack([found[name] for name in self.stems], dim=1))
+        return results
 
-    def _stage(self, i, x, add):
-        """One axial stage (time attention, band attention) plus the following adapter injection."""
-        b = x.shape[0]
-        time_tf, band_tf = self.layers[i]
-        x = rearrange(x, 'b t q d -> (b q) t d')
-        x = self._ckpt(time_tf, x)  # nested: only matters while the outer stage is recomputed
-        x = rearrange(x, '(b q) t d -> (b t) q d', b=b)
-        x = self._ckpt(band_tf, x)
-        x = rearrange(x, '(b t) q d -> b t q d', b=b)
-        if add is not None:
-            x = x + add.unsqueeze(2)
-        return x
-
-    def _core(self, x, cond_adds):
-        """x: (B, T, Q, D) band tokens -> same shape after 8 axial stages with adapter injections.
-        With use_torch_checkpoint, a whole stage is one checkpoint segment (8 saved inputs, not 16)."""
-        if cond_adds is not None:
-            x = x + cond_adds[0].unsqueeze(2)
-        for i in range(len(self.layers)):
-            add = cond_adds[i + 1] if cond_adds is not None else None
-            x = self._ckpt(partial(self._stage, i), x, add)
-        return x
-
-    def _feedback(self, est):
-        """est: complex (B, n, S, F, T) -> (B, T, Q, D) additive feedback (zero at init)."""
-        fb = 0.
-        for i in range(self.num_stems):
-            tokens, _ = self.front(self._spec_to_input(est[:, i]), use_checkpoint=self.use_torch_checkpoint and self.training)
-            fb = fb + self.feedback_proj[i](tokens)
-        return fb
-
-    # ------------------------------------------------------------------ forward
     def forward(self, raw_audio, target=None, active_stem_ids=None, return_loss_breakdown=False):
-        if raw_audio.ndim == 2:
-            raw_audio = raw_audio.unsqueeze(1)
-        b, s, n = raw_audio.shape
-        assert s == self.audio_channels, f'expected {self.audio_channels} channels, got {s}'
-        device = raw_audio.device
-        window = self._window(device)
-
-        spec = torch.stft(raw_audio.reshape(b * s, n), **self.stft_kwargs, window=window, return_complex=True)
-        spec = spec.view(b, s, self.n_freqs, -1)  # (B, S, F, T)
-        n_frames = spec.shape[-1]
-
-        cond_adds = None
-        if self.use_conditioning:
-            states = self._conditioning(raw_audio, n_frames)  # (B, L, T, C) float32, no grad
-            cond_adds = [adapter(states) for adapter in self.adapters]
-
-        ckpt_front = self.use_torch_checkpoint and self.training
-        x0, bin_feats = self.front(self._spec_to_input(spec), use_checkpoint=ckpt_front)
-
-        passes = self.num_passes if self.training else (self.inference_passes or self.num_passes)
-        estimates, est = [], None
-        for k in range(passes):
-            x = x0
-            if self.num_passes > 1:
-                x = x + self.pass_emb.view(self.num_passes, self.dim)[min(k, self.num_passes - 1)].to(x.dtype)
-                if est is not None:
-                    x = x + self._feedback(est)
-            x = self._core(x, cond_adds)
-            masks = self.back(x, bin_feats, use_checkpoint=ckpt_front)  # (B, T, F, n*S*2)
-            masks = rearrange(masks.float(), 'b t f (n s c) -> b n s f t c', n=self.num_stems, s=s, c=2)
-            est = torch.view_as_complex(masks.contiguous()) * spec.unsqueeze(1)
-            if self.num_stems > 1 and self.mixture_consistency:
-                est = est + (spec.unsqueeze(1) - est.sum(dim=1, keepdim=True)) / self.num_stems
-            estimates.append(est)
-
-        stem_ids = list(range(self.num_stems)) if active_stem_ids is None else list(active_stem_ids)
+        if raw_audio.ndim != 3 or raw_audio.shape[1] != CHANNELS:
+            raise ValueError(f'expected stereo audio (batch, 2, samples), got {tuple(raw_audio.shape)}')
+        estimates = self._separate(raw_audio, self.train_passes if self.training else self.inference_passes)
+        ids = list(range(len(self.stems)) if active_stem_ids is None else active_stem_ids)
 
         if target is None:
-            audio = self._istft(estimates[-1][:, stem_ids], n, window)
-            return audio.squeeze(1) if audio.shape[1] == 1 else audio
+            audio = estimates[-1][:, ids]
+            return audio.squeeze(1) if len(ids) == 1 else audio
 
         if target.ndim == 3:
             target = target.unsqueeze(1)
-        target = target[:, stem_ids] if target.shape[1] == self.num_stems else target
-        total, l1_sum, stft_sum = 0., 0., 0.
-        wsum = float(sum(self.pass_loss_weights[:passes]))
-        for k, est_k in enumerate(estimates):
-            recon = self._istft(est_k[:, stem_ids], n, window)
-            l1, mr = self._loss(recon, target[..., :recon.shape[-1]], device)
-            w = self.pass_loss_weights[k] / wsum
-            total = total + w * (l1 + self.multi_stft_resolution_loss_weight * mr)
-            l1_sum, stft_sum = l1_sum + w * l1, stft_sum + w * mr
-        if return_loss_breakdown:
-            return total, (l1_sum, stft_sum)
-        return total
+        if target.shape[1] == len(self.stems):
+            target = target[:, ids]
+        # with more passes than in training, the last weight is repeated
+        weights = [self.pass_loss_weights[min(i, self.train_passes - 1)] for i in range(len(estimates))]
+        l1_sum, stft_sum = 0., 0.
+        for weight, estimate in zip(weights, estimates):
+            l1, stft = self._loss(estimate[:, ids], target)
+            l1_sum = l1_sum + weight / sum(weights) * l1
+            stft_sum = stft_sum + weight / sum(weights) * stft
+        total = l1_sum + self.multi_stft_resolution_loss_weight * stft_sum
+        return (total, (l1_sum, stft_sum)) if return_loss_breakdown else total
 
-    def _istft(self, est, length, window):
-        """est: complex (B, n, S, F, T) -> (B, n, S, N)"""
-        b, ns, s, f, t = est.shape
-        est = est.reshape(b * ns * s, f, t)
-        if self.zero_dc:
-            est = torch.cat([torch.zeros_like(est[:, :1]), est[:, 1:]], dim=1)
-        audio = torch.istft(est, **self.stft_kwargs, window=window, length=length)
-        return audio.view(b, ns, s, -1)
-
-    def _loss(self, recon, target, device):
-        l1 = F.l1_loss(recon, target)
-        mr = 0.
-        r = rearrange(recon, 'b n s t -> (b n s) t').float()
-        y = rearrange(target, 'b n s t -> (b n s) t').float()
-        for win in self.multi_stft_resolutions_window_sizes:
-            kw = dict(n_fft=max(win, self.multi_stft_n_fft), win_length=win, return_complex=True,
-                      window=torch.hann_window(win, device=device), **self.multi_stft_kwargs)
-            mr = mr + F.l1_loss(torch.stft(r, **kw), torch.stft(y, **kw))  # complex L1, as in MSST RoFormers
-        return l1, mr
+    def _loss(self, estimate, target):
+        """Waveform L1 and multi-resolution complex STFT L1, as in the MSST RoFormers."""
+        estimate, target = estimate.float(), target.float()
+        stft_loss = 0.
+        for size in self.multi_stft_resolutions_window_sizes:
+            kwargs = dict(n_fft=max(size, 2048), hop_length=self.multi_stft_hop_size, win_length=size,
+                          window=torch.hann_window(size, device=estimate.device), return_complex=True)
+            stft_loss = stft_loss + F.l1_loss(torch.stft(estimate.flatten(0, 2), **kwargs),
+                                              torch.stft(target.flatten(0, 2), **kwargs))
+        return F.l1_loss(estimate, target), stft_loss

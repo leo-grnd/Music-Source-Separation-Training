@@ -4,7 +4,7 @@ description = "Training and inference code for music source separation experimen
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT AND CC-BY-NC-4.0"  # CC-BY-NC-4.0: third-party models/deformer only
-license-files = ["LICENSE", "models/deformer/LICENSE"]
+license-files = ["LICENSE", "models/deformer/LICENSE", "models/stem_fission/LICENSE", "models/stem_fission/LICENSE_PupuM2D"]
 authors = [{ name = "Roman Solovyev (ZFTurbo)" }]
 keywords = []
 classifiers = []
@@ -131,7 +131,7 @@ scnet_unofficial = [
   "mamba-ssm ; platform_system == 'Linux' and platform_machine == 'x86_64'"
 ]
 segm_models = ["segmentation-models-pytorch", "timm"]
-stem_fission = [
+stem_fission_unofficial = [
   "beartype",
   "einops",
   "librosa",
